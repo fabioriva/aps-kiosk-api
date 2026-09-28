@@ -27,9 +27,10 @@ class PLC extends EventEmitter {
       lang: buffer.readInt16BE(0),
       page: buffer.readInt16BE(2),
       card: buffer.readInt16BE(4),
-      closeMesg: buffer.readInt16BE(6),
-      errorMesg: buffer.readInt16BE(8),
-      successMesg: buffer.readInt16BE(10)
+      uid: buffer.slice(6, 14).toString('hex').toUpperCase(),
+      closeMesg: buffer.readInt16BE(6 + 8),
+      errorMesg: buffer.readInt16BE(8 + 8),
+      successMesg: buffer.readInt16BE(10 + 8)
     }
   }
 
