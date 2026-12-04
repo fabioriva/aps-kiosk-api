@@ -104,11 +104,12 @@ const tag = async (plc, body) => {
 const app = async () => {
   try {
     const plc = new Plc();
-    plc.run();
     const app = uWS
       .App()
       .listen(Number(process.env.PORT), (token) => logger.info(token));
     const prefix = process.env.PATHNAME;
+    let lastMessage;
+    let lastSentAt = 0;
     app
       .get(prefix + "/cancel/:status", handle(plc, "cancel", writeBit(6)))
       .get(prefix + "/close/:status", handle(plc, "close", writeBit(8)))
@@ -117,15 +118,25 @@ const app = async () => {
       .get(prefix + "/motion/:status", handle(plc, "motion", writeBit(9)))
       .post(prefix + "/pin", handle(plc, "pin", pin, true))
       .post(prefix + "/tag", handle(plc, "tag", tag, true))
-      .ws(process.env.PATHNAME, {
-        open: (ws) => ws.subscribe(process.env.PATHNAME),
+      .ws(prefix, {
+        open: (ws) => {
+          ws.subscribe(prefix);
+          if (lastMessage !== undefined && performance.now() - lastSentAt < 3000) {
+            ws.send(lastMessage);
+          }
+        },
       })
       .any("/*", (res) => {
         sendJson(res, { message: "Resource not found" }, "404 Not Found");
       });
-    // const plc = new Plc()
-    // plc.run()
-    plc.on("pub", ({ channel, data }) => app.publish(channel, data));
+    plc.on("pub", ({ channel, data }) => {
+      const now = performance.now();
+      if (data === lastMessage && now - lastSentAt < 1000) return;
+      lastMessage = data;
+      lastSentAt = now;
+      app.publish(channel, data);
+    });
+    plc.run();
   } catch (e) {
     logger.error(new Error(e));
     process.exit(1);
