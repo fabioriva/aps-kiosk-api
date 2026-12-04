@@ -97,9 +97,9 @@ class PLC extends EventEmitter {
           continue
         }
 
-        const { args, resolve } = this.pendingWrites.shift()
+        const { operation, resolve } = this.pendingWrites.shift()
         try {
-          resolve(await writeArea(this.client, ...args))
+          resolve(await operation())
         } catch (error) {
           resolve(false)
           this.goOffline(error)
@@ -111,9 +111,25 @@ class PLC extends EventEmitter {
   }
 
   async write (...args) {
+    return this.enqueueWrite(() => writeArea(this.client, ...args))
+  }
+
+  async writeTag (uidOffset, uid, dataOffset, data) {
+    return this.enqueueWrite(async () => {
+      const currentUid = await readArea(this.client, 0x84, DBNR, uidOffset, uid.length, 0x02)
+      if (currentUid.length !== uid.length) throw new Error('Incomplete PLC tag UID')
+      if (currentUid.some(byte => byte !== 0)) return 'busy'
+
+      // The PLC scans a nonzero UID as the signal that the tag is ready.
+      if (data) await writeArea(this.client, 0x84, DBNR, dataOffset, data.length, 0x02, data)
+      return writeArea(this.client, 0x84, DBNR, uidOffset, uid.length, 0x02, uid)
+    })
+  }
+
+  async enqueueWrite (operation) {
     if (!this.online || this.pendingWrites.length >= MAX_PENDING_WRITES) return false
     return new Promise(resolve => {
-      this.pendingWrites.push({ args, resolve })
+      this.pendingWrites.push({ operation, resolve })
       void this.drain()
     })
   }

@@ -140,52 +140,64 @@ const pin = async (res, req, plc) => {
   }
 };
 
-const tag = async (res, req, plc) => {
-  try {
-    log(req);
-    readJson(res, async (json) => {
-      const { uid, data } = json;
-      let done;
-      // UID
-      console.log("uid:", typeof uid, uid.length, uid);
-      const uidBuffer = Buffer.from(uid, "hex");
-      console.log(uidBuffer, uidBuffer.length);
-      done = await plc.write(
-        0x84,
-        DBNR,
-        Number(process.env.OFFSET_UID),
-        uidBuffer.length,
-        0x02,
-        uidBuffer,
-      );
-      console.log("write uid", done);
-      // data
-      console.log("data:", typeof data, data.length, data);
-      if (data[0] === "F" && data[data.length - 1] === "E") {
-        const park = Number(data.slice(1, 3));
-        const tag = Number(data.slice(3, 7));
-        const dataBuffer = Buffer.alloc(4);
-        dataBuffer.writeInt16BE(park, 0);
-        dataBuffer.writeInt16BE(tag, 2);
-        console.log(dataBuffer, dataBuffer.length);
-        done = await plc.write(
-          0x84,
-          DBNR,
-          Number(process.env.OFFSET_DATA),
-          dataBuffer.length,
-          0x02,
-          dataBuffer,
-        );
-        console.log("write data", done);
-      } else {
-        console.log("Tag not formatted");
+const tag = (res, req, plc) => {
+  log(req);
+  readJson(
+    res,
+    async (body) => {
+      const { uid, data } = body ?? {};
+      if (
+        typeof uid !== "string" ||
+        !/^(?:[a-fA-F0-9]{2}){1,8}$/.test(uid) ||
+        /^0+$/.test(uid)
+      ) {
+        return sendJson(res, { written: false, message: "Invalid tag UID" });
       }
-      sendJson(res, { uid, data });
-    });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
-  }
+
+      const uidOnly = data == null || data === "";
+      if (!uidOnly && (typeof data !== "string" || !/^F[0-9]{6}E$/.test(data))) {
+        return sendJson(res, { written: false, message: "Invalid tag data" });
+      }
+
+      const uidOffset = Number(process.env.OFFSET_UID?.trim() || NaN);
+      const dataOffset = Number(process.env.OFFSET_DATA?.trim() || NaN);
+      if (
+        !Number.isInteger(uidOffset) ||
+        uidOffset < 0 ||
+        (!uidOnly && (!Number.isInteger(dataOffset) || dataOffset < 0))
+      ) {
+        logger.error("Invalid PLC tag offsets");
+        return sendJson(res, {
+          written: false,
+          message: "Invalid PLC tag configuration",
+        });
+      }
+
+      const uidBuffer = Buffer.from(uid.padEnd(16, "0"), "hex");
+      const dataBuffer = uidOnly ? undefined : Buffer.alloc(4);
+      if (dataBuffer) {
+        dataBuffer.writeInt16BE(Number(data.slice(1, 3)), 0);
+        dataBuffer.writeInt16BE(Number(data.slice(3, 7)), 2);
+      }
+
+      try {
+        const result = await plc.writeTag(uidOffset, uidBuffer, dataOffset, dataBuffer);
+        if (result === "busy") {
+          return sendJson(res, { written: false, message: "Previous tag still pending" });
+        }
+        if (!result) {
+          return sendJson(res, { written: false, message: "PLC tag write failed" });
+        }
+        sendJson(res, { uid, data, written: true });
+      } catch (error) {
+        logger.error(error);
+        sendJson(res, { written: false, message: "PLC tag write failed" });
+      }
+    },
+    () => {
+      res.aborted = true;
+    },
+  );
 };
 
 const app = async () => {
