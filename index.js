@@ -2,7 +2,7 @@ import 'dotenv/config.js'
 import * as uWS from 'uWebSockets.js'
 import pino from 'pino'
 import { readJson, sendJson } from './json.js'
-import Plc from './Plc.js'
+import Plc from './Plc_V2.js'
 
 const DBNR = Number(process.env.DB_NR)
 
