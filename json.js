@@ -1,51 +1,60 @@
-/* Helper function for reading a posted JSON body */
-export const readJson = (res, cb, err) => {
-  let buffer
-  /* Register data cb */
-  res.onData((ab, isLast) => {
-    const chunk = Buffer.from(ab)
-    if (isLast) {
-      let json
-      if (buffer) {
-        try {
-          json = JSON.parse(Buffer.concat([buffer, chunk]))
-        } catch (e) {
-          /* res.close calls onAborted */
-          res.close()
-          return
-        }
-        cb(json)
-      } else {
-        try {
-          json = JSON.parse(chunk)
-        } catch (e) {
-          /* res.close calls onAborted */
-          res.close()
-          return
-        }
-        cb(json)
-      }
-    } else {
-      if (buffer) {
-        buffer = Buffer.concat([buffer, chunk])
-      } else {
-        buffer = Buffer.concat([chunk])
-      }
-    }
-  })
+const MAX_JSON_BYTES = 1024
 
-  /* Register error cb */
-  res.onAborted(err)
+export class HttpError extends Error {
+  constructor (status, message) {
+    super(message)
+    this.status = status
+  }
 }
 
-/* Helper function for sending JSON */
-export const sendJson = (res, data) => {
-  /* If we were aborted, you cannot respond */
-  if (!res.aborted) {
-    res.cork(() => {
-      res
-        .writeHeader('Content-Type', 'application/json')
-        .end(JSON.stringify(data))
-    })
+export const markAborted = res => {
+  res.aborted = true
+}
+
+export const readJson = (res, req) => new Promise((resolve, reject) => {
+  let finished = false
+  res.onAborted(() => {
+    finished = true
+    markAborted(res)
+    reject(new Error('Request aborted'))
+  })
+
+  const length = req.getHeader('content-length')
+  if (Number(length) > MAX_JSON_BYTES) {
+    return reject(new HttpError('413 Payload Too Large', 'JSON body is too large'))
   }
+  if ((!length || Number(length) === 0) && !req.getHeader('transfer-encoding')) {
+    return reject(new HttpError('400 Bad Request', 'JSON body is required'))
+  }
+
+  const buffer = Buffer.allocUnsafe(MAX_JSON_BYTES)
+  let bytes = 0
+  res.onData((chunk, last) => {
+    if (finished) return
+    if (bytes + chunk.byteLength > MAX_JSON_BYTES) {
+      finished = true
+      return reject(new HttpError('413 Payload Too Large', 'JSON body is too large'))
+    }
+
+    // uWebSockets.js owns the ArrayBuffer and can reuse it after this callback.
+    buffer.set(new Uint8Array(chunk), bytes)
+    bytes += chunk.byteLength
+    if (!last) return
+    finished = true
+    try {
+      resolve(JSON.parse(buffer.toString('utf8', 0, bytes)))
+    } catch {
+      reject(new HttpError('400 Bad Request', 'Invalid JSON body'))
+    }
+  })
+})
+
+export const sendJson = (res, data, status = '200 OK') => {
+  if (res.aborted) return
+  res.cork(() => {
+    res.writeStatus(status)
+      .writeHeader('Content-Type', 'application/json')
+      .writeHeader('Cache-Control', 'no-store')
+      .end(JSON.stringify(data))
+  })
 }

@@ -1,203 +1,104 @@
 import "dotenv/config.js";
 import * as uWS from "uWebSockets.js";
 import pino from "pino";
-import { readJson, sendJson } from "./json.js";
+import { HttpError, markAborted, readJson, sendJson } from "./json.js";
 import Plc from "./Plc_V2.js";
 
 const DBNR = Number(process.env.DB_NR);
 
 const logger = pino();
 
-const log = (req) => {
-  logger.info({
-    "user-agent": req.getHeader("user-agent"),
-    method: req.getMethod(),
-    url: req.getUrl(),
-  });
-};
+const badRequest = (message) => new HttpError("400 Bad Request", message);
+const plcUnavailable = () => new HttpError("503 Service Unavailable", "PLC write unavailable");
 
-const cancel = async (res, req, plc) => {
+const handle = (plc, route, action, hasBody = false) => async (res, req) => {
+  logger.info({ method: req.getMethod(), route });
+  if (!hasBody) res.onAborted(() => markAborted(res));
+
   try {
-    log(req);
-    res.onAborted(() => {
-      res.aborted = true;
-    });
-    const status = req.getParameter(0);
-    const buffer = Buffer.allocUnsafe(1);
-    buffer.writeUInt8(parseInt(status), 0);
-    const start = Number(process.env.OFFSET_BITS) * 8 + 6; // PLC R.BIT[6]
-    const done = await plc.write(0x84, DBNR, start, 1, 0x01, buffer);
-    sendJson(res, { message: done ? status : "error" });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
+    const input = hasBody ? await readJson(res, req) : req.getParameter(0);
+    if (res.aborted) return;
+    sendJson(res, await action(plc, input));
+  } catch (error) {
+    if (res.aborted) return;
+    let failure = error;
+    if (!(failure instanceof HttpError)) {
+      logger.error(error);
+      failure = new HttpError("500 Internal Server Error", "Internal server error");
+    }
+    const { status, message } = failure;
+    sendJson(res, hasBody ? { written: false, message } : { message }, status);
   }
 };
 
-const close = async (res, req, plc) => {
-  try {
-    log(req);
-    res.onAborted(() => {
-      res.aborted = true;
-    });
-    const status = req.getParameter(0);
-    const buffer = Buffer.allocUnsafe(1);
-    buffer.writeUInt8(parseInt(status), 0);
-    const start = Number(process.env.OFFSET_BITS) * 8 + 8; // PLC R.BIT[8]
-    const done = await plc.write(0x84, DBNR, start, 1, 0x01, buffer);
-    sendJson(res, { message: done ? status : "error" });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
-  }
+const writeBit = (bit) => async (plc, status) => {
+  if (status !== "0" && status !== "1") throw badRequest("Invalid bit status");
+  const start = Number(process.env.OFFSET_BITS) * 8 + bit;
+  const buffer = Buffer.from([Number(status)]);
+  if (!await plc.write(0x84, DBNR, start, 1, 0x01, buffer)) throw plcUnavailable();
+  return { message: status };
 };
 
-const confirm = async (res, req, plc) => {
-  try {
-    log(req);
-    res.onAborted(() => {
-      res.aborted = true;
-    });
-    const status = req.getParameter(0);
-    const buffer = Buffer.allocUnsafe(1);
-    buffer.writeUInt8(parseInt(status), 0);
-    const start = Number(process.env.OFFSET_BITS) * 8 + 7; // PLC R.BIT[7]
-    const done = await plc.write(0x84, DBNR, start, 1, 0x01, buffer);
-    sendJson(res, { message: done ? status : "error" });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
-  }
+const key = async (plc, status) => {
+  if (!/^[01][a-fA-F0-9]$/.test(status)) throw badRequest("Invalid key status");
+  const buffer = Buffer.from(status, "hex");
+  const start = Number(process.env.OFFSET_KEY);
+  if (!await plc.write(0x84, DBNR, start, 1, 0x02, buffer)) throw plcUnavailable();
+  return { message: status };
 };
 
-const key = async (res, req, plc) => {
-  try {
-    log(req);
-    res.onAborted(() => {
-      res.aborted = true;
-    });
-    const key = req.getParameter(0);
-    console.log("/api/key", typeof key, key);
-    const buffer = Buffer.allocUnsafe(1);
-    buffer.writeUInt8(parseInt(key, 16), 0);
-    // // const buffer = Buffer.from(key)
-    console.log("/api/key", typeof key, key, buffer);
-    const done = await plc.write(
-      0x84,
-      DBNR,
-      Number(process.env.OFFSET_KEY),
-      1,
-      0x02,
-      buffer,
-    );
-    sendJson(res, { message: done ? key : "error" });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
+const pin = async (plc, body) => {
+  const { pin } = body ?? {};
+  if (typeof pin !== "string" || !/^[a-fA-F0-9]{3}$/.test(pin)) {
+    throw badRequest("PIN must have three hexadecimal digits");
   }
+
+  const buffer = Buffer.alloc(2);
+  buffer.writeUInt16BE(Number.parseInt(pin, 16));
+  const start = Number(process.env.OFFSET_PIN);
+  if (!await plc.write(0x84, DBNR, start, 2, 0x02, buffer)) throw plcUnavailable();
+  return { pin, written: true };
 };
 
-const motion = async (res, req, plc) => {
-  try {
-    log(req);
-    res.onAborted(() => {
-      res.aborted = true;
-    });
-    const status = req.getParameter(0);
-    const buffer = Buffer.allocUnsafe(1);
-    buffer.writeUInt8(parseInt(status), 0);
-    const start = Number(process.env.OFFSET_BITS) * 8 + 9; // PLC R.BIT[9]
-    const done = await plc.write(0x84, DBNR, start, 1, 0x01, buffer);
-    sendJson(res, { message: done ? status : "error" });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
+const tag = async (plc, body) => {
+  const { uid, data } = body ?? {};
+  if (
+    typeof uid !== "string" ||
+    !/^(?:[a-fA-F0-9]{2}){1,8}$/.test(uid) ||
+    /^0+$/.test(uid)
+  ) {
+    throw badRequest("Invalid tag UID");
   }
-};
 
-const pin = async (res, req, plc) => {
-  try {
-    log(req);
-    readJson(res, async (json) => {
-      const { pin } = json;
-      // const regexp = /^[a-fA-F0-9]{3}$/
-      // console.log(json, regexp.test(json.pin))
-      const buffer = Buffer.alloc(2);
-      buffer.writeInt16BE(parseInt(pin, 16), 0); // string to hex
-      const done = await plc.write(
-        0x84,
-        DBNR,
-        Number(process.env.OFFSET_PIN),
-        2,
-        0x02,
-        buffer,
-      );
-      sendJson(res, { pin, written: done });
-    });
-  } catch (e) {
-    logger.error(new Error(e));
-    sendJson(res, { message: "error" });
+  const uidOnly = data == null || data === "";
+  if (!uidOnly && (typeof data !== "string" || !/^F[0-9]{6}E$/.test(data))) {
+    throw badRequest("Invalid tag data");
   }
-};
 
-const tag = (res, req, plc) => {
-  log(req);
-  readJson(
-    res,
-    async (body) => {
-      const { uid, data } = body ?? {};
-      if (
-        typeof uid !== "string" ||
-        !/^(?:[a-fA-F0-9]{2}){1,8}$/.test(uid) ||
-        /^0+$/.test(uid)
-      ) {
-        return sendJson(res, { written: false, message: "Invalid tag UID" });
-      }
+  const uidOffset = Number(process.env.OFFSET_UID?.trim() || NaN);
+  const dataOffset = Number(process.env.OFFSET_DATA?.trim() || NaN);
+  if (
+    !Number.isInteger(uidOffset) ||
+    uidOffset < 0 ||
+    (!uidOnly && (!Number.isInteger(dataOffset) || dataOffset < 0))
+  ) {
+    logger.error("Invalid PLC tag offsets");
+    throw new HttpError("500 Internal Server Error", "Invalid PLC tag configuration");
+  }
 
-      const uidOnly = data == null || data === "";
-      if (!uidOnly && (typeof data !== "string" || !/^F[0-9]{6}E$/.test(data))) {
-        return sendJson(res, { written: false, message: "Invalid tag data" });
-      }
+  const uidBuffer = Buffer.from(uid.padEnd(16, "0"), "hex");
+  const dataBuffer = uidOnly ? undefined : Buffer.alloc(4);
+  if (dataBuffer) {
+    dataBuffer.writeInt16BE(Number(data.slice(1, 3)), 0);
+    dataBuffer.writeInt16BE(Number(data.slice(3, 7)), 2);
+  }
 
-      const uidOffset = Number(process.env.OFFSET_UID?.trim() || NaN);
-      const dataOffset = Number(process.env.OFFSET_DATA?.trim() || NaN);
-      if (
-        !Number.isInteger(uidOffset) ||
-        uidOffset < 0 ||
-        (!uidOnly && (!Number.isInteger(dataOffset) || dataOffset < 0))
-      ) {
-        logger.error("Invalid PLC tag offsets");
-        return sendJson(res, {
-          written: false,
-          message: "Invalid PLC tag configuration",
-        });
-      }
-
-      const uidBuffer = Buffer.from(uid.padEnd(16, "0"), "hex");
-      const dataBuffer = uidOnly ? undefined : Buffer.alloc(4);
-      if (dataBuffer) {
-        dataBuffer.writeInt16BE(Number(data.slice(1, 3)), 0);
-        dataBuffer.writeInt16BE(Number(data.slice(3, 7)), 2);
-      }
-
-      try {
-        const result = await plc.writeTag(uidOffset, uidBuffer, dataOffset, dataBuffer);
-        if (result === "busy") {
-          return sendJson(res, { written: false, message: "Previous tag still pending" });
-        }
-        if (!result) {
-          return sendJson(res, { written: false, message: "PLC tag write failed" });
-        }
-        sendJson(res, { uid, data, written: true });
-      } catch (error) {
-        logger.error(error);
-        sendJson(res, { written: false, message: "PLC tag write failed" });
-      }
-    },
-    () => {
-      res.aborted = true;
-    },
-  );
+  const result = await plc.writeTag(uidOffset, uidBuffer, dataOffset, dataBuffer);
+  if (result === "busy") {
+    throw new HttpError("409 Conflict", "Previous tag still pending");
+  }
+  if (!result) throw plcUnavailable();
+  return { uid, data, written: true };
 };
 
 const app = async () => {
@@ -207,34 +108,20 @@ const app = async () => {
     const app = uWS
       .App()
       .listen(Number(process.env.PORT), (token) => logger.info(token));
+    const prefix = process.env.PATHNAME;
     app
-      .get(process.env.PATHNAME + "/cancel/:status", async (res, req) =>
-        cancel(res, req, plc),
-      )
-      .get(process.env.PATHNAME + "/close/:status", async (res, req) =>
-        close(res, req, plc),
-      )
-      .get(process.env.PATHNAME + "/confirm/:status", async (res, req) =>
-        confirm(res, req, plc),
-      )
-      .get(process.env.PATHNAME + "/key/:status", async (res, req) =>
-        key(res, req, plc),
-      )
-      .get(process.env.PATHNAME + "/motion/:status", async (res, req) =>
-        motion(res, req, plc),
-      )
-      .post(process.env.PATHNAME + "/pin", async (res, req) =>
-        pin(res, req, plc),
-      )
-      .post(process.env.PATHNAME + "/tag", async (res, req) =>
-        tag(res, req, plc),
-      )
+      .get(prefix + "/cancel/:status", handle(plc, "cancel", writeBit(6)))
+      .get(prefix + "/close/:status", handle(plc, "close", writeBit(8)))
+      .get(prefix + "/confirm/:status", handle(plc, "confirm", writeBit(7)))
+      .get(prefix + "/key/:status", handle(plc, "key", key))
+      .get(prefix + "/motion/:status", handle(plc, "motion", writeBit(9)))
+      .post(prefix + "/pin", handle(plc, "pin", pin, true))
+      .post(prefix + "/tag", handle(plc, "tag", tag, true))
       .ws(process.env.PATHNAME, {
         open: (ws) => ws.subscribe(process.env.PATHNAME),
       })
-      .any("/*", (res, req) => {
-        log(req);
-        res.end("aps-kiosk-api - resource not found");
+      .any("/*", (res) => {
+        sendJson(res, { message: "Resource not found" }, "404 Not Found");
       });
     // const plc = new Plc()
     // plc.run()
